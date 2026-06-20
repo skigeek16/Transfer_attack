@@ -1,8 +1,8 @@
 import os
 import uuid
+import random
 from pathlib import Path
 
-os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
 os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
 
 import numpy as np
@@ -25,9 +25,7 @@ ALL_ATTACKS = [
     'TI_FGSM',
     'SI_NI_FGSM',
     'MI_ADMIX_DI_TI',
-    'BPA_CNN',
-    'BSR',
-    'DECOWA',
+    'OPS',
 ]
 
 ATTACK_COLS = {
@@ -36,18 +34,16 @@ ATTACK_COLS = {
     'TI_FGSM': 'ti_fgsm_path',
     'SI_NI_FGSM': 'si_ni_fgsm_path',
     'MI_ADMIX_DI_TI': 'mi_admix_di_ti_path',
-    'BPA_CNN': 'bpa_cnn_path',
-    'BSR': 'bsr_path',
-    'DECOWA': 'decowa_path',
+    'OPS': 'ops_path',
 }
 
 EPSILON = 0.062
 NUM_ITER = 5
 DECAY = 1.0
-DECOWA_MESH = 3
-DECOWA_NUM_WARPING = 20
-DECOWA_NOISE_SCALE = 2.0
-DECOWA_RHO = 0.01
+OPS_BETA = 2.0
+OPS_NUM_NEIGHBOR = 10
+OPS_NUM_OPERATOR = 10
+OPS_SAMPLE_LEVELS = (2, 3, 4)
 
 
 def configure_cpu_runtime(tf_threads: int = 1) -> None:
@@ -246,78 +242,11 @@ def mi_admix_di_ti(model, x, tgt_emb, attack_type, pool_imgs, input_size):
         adv = tf.clip_by_value(adv, -1.0, 1.0)
     return adv
 
-# Student-contributed attack integration:
-# BPA_CNN by Om Singh Rawat (IIT Delhi)
-# Paper basis: Rethinking the Backward Propagation for Adversarial Transferability
-# (NeurIPS 2023)
-def bpa_cnn(model, x, tgt_emb, attack_type):
-    """BPA-CNN: Backward Propagation Attack adapted for CNN face models.
 
-    BPA (NeurIPS 2023) improves adversarial transferability by replacing
-    sharp backward operations (ReLU, MaxPool) with smooth alternatives
-    (SiLU derivative, softmax-weighted pooling).
-
-    Since we cannot modify internal layers of pre-trained DeepFace models,
-    we apply BPA's two key gradient-smoothing principles at the input level:
-      1. SiLU-derivative scaling  – counteracts ReLU binary gradient masking
-      2. Gaussian spatial smoothing – counteracts MaxPool gradient concentration
-    """
-    adv = tf.identity(x)
-    g = tf.zeros_like(x)
-    alpha = EPSILON / NUM_ITER
-    tgt_emb = tf.nn.l2_normalize(tgt_emb, axis=1)
-    kernel = gaussian_kernel(k=5, sigma=1.0)
-    temperature = 3.0
-
-    for _ in range(NUM_ITER):
-        with tf.GradientTape() as tape:
-            tape.watch(adv)
-            emb = compute_embedding(model, adv)
-            cos = tf.reduce_sum(emb * tgt_emb, axis=1)
-            loss = attack_loss(cos, attack_type)
-
-        grad = tape.gradient(loss, adv)
-
-        # BPA Step 1: SiLU-inspired gradient smoothing
-        # SiLU'(x) = sigmoid(x) + x * sigmoid(x) * (1 - sigmoid(x))
-        # Applied to the gradient to counteract ReLU's binary masking
-        scaled = temperature * grad
-        sig = tf.sigmoid(scaled)
-        silu_deriv = sig + scaled * sig * (1.0 - sig)
-        grad = grad * silu_deriv
-
-        # BPA Step 2: Gaussian spatial smoothing
-        # Counteracts MaxPool's winner-take-all gradient concentration
-        grad = tf.nn.depthwise_conv2d(grad, kernel, [1, 1, 1, 1], 'SAME')
-
-        # Momentum accumulation (inherited from MI-FGSM base)
-        grad = grad / (tf.reduce_mean(tf.abs(grad)) + 1e-8)
-        g = DECAY * g + grad
-        adv = adv + alpha * tf.sign(g)
-        adv = tf.clip_by_value(adv, x - EPSILON, x + EPSILON)
-        adv = tf.clip_by_value(adv, -1.0, 1.0)
-
-    return adv
-
-
-_BSR_MIN_DIM = 4
-
-
-def _bsr_get_lengths(total: int, num_block: int):
-    rand = np.random.uniform(size=num_block).astype(np.float32)
-    sizes = np.round(rand * total / rand.sum()).astype(np.int32)
-    sizes = np.maximum(sizes, _BSR_MIN_DIM)
-    while sizes.sum() > total:
-        sizes[sizes.argmax()] -= 1
-    while sizes.sum() < total:
-        sizes[sizes.argmin()] += 1
-    return sizes.tolist()
-
-
-def _bsr_rotate(image, angle_rad):
+def _ops_rotate(image, angle_rad):
     h_int = int(image.shape[1])
     w_int = int(image.shape[2])
-    if h_int < _BSR_MIN_DIM or w_int < _BSR_MIN_DIM:
+    if h_int < 4 or w_int < 4:
         return image
     cx, cy = float(w_int) / 2.0, float(h_int) / 2.0
     cos_a = tf.math.cos(-angle_rad)
@@ -338,190 +267,134 @@ def _bsr_rotate(image, angle_rad):
     )
 
 
-def _bsr_shuffle_rotate(x, num_block: int = 2):
-    h_val, w_val = int(x.shape[1]), int(x.shape[2])
-    w_strips = tf.split(x, _bsr_get_lengths(w_val, num_block), axis=2)
-    result_w = []
-    for wi in np.random.permutation(num_block).tolist():
-        h_strips = tf.split(w_strips[wi], _bsr_get_lengths(h_val, num_block), axis=1)
-        result_h = []
-        for hi in np.random.permutation(num_block).tolist():
-            angle = tf.random.truncated_normal([], stddev=0.05)
-            result_h.append(_bsr_rotate(h_strips[hi], angle))
-        result_w.append(tf.concat(result_h, axis=1))
-    return tf.concat(result_w, axis=2)
-
-
-# Student-contributed attack integration:
-# BSR by Chirag Sharma (IIIT Vadodara)
-# Paper basis: Boosting Adversarial Transferability by Block Shuffle and Rotation
-# (CVPR 2024)
-def bsr(model, x, tgt_emb, attack_type, num_copies: int = 20, num_block: int = 2):
-    adv = tf.Variable(tf.identity(x), trainable=True, dtype=tf.float32)
-    g = tf.zeros_like(x)
-    alpha = EPSILON / NUM_ITER
-    tgt_emb = tf.nn.l2_normalize(tgt_emb, axis=1)
-    for _ in range(NUM_ITER):
-        with tf.GradientTape() as tape:
-            copies = [_bsr_shuffle_rotate(adv, num_block) for _ in range(num_copies)]
-            x_batch = tf.concat(copies, axis=0)
-            tgt_rep = tf.repeat(tgt_emb, num_copies, axis=0)
-            emb = compute_embedding(model, x_batch)
-            cos = tf.reduce_sum(emb * tgt_rep, axis=1)
-            loss = attack_loss(cos, attack_type)
-        grad = tape.gradient(loss, adv)
-        grad = grad / (tf.reduce_mean(tf.abs(grad)) + 1e-8)
-        g = DECAY * g + grad
-        adv.assign(adv + alpha * tf.sign(g))
-        adv.assign(tf.clip_by_value(adv, x - EPSILON, x + EPSILON))
-        adv.assign(tf.clip_by_value(adv, -1.0, 1.0))
-    return tf.identity(adv)
-
-
-def _decowa_grid_points_2d(width, height):
-    a = tf.linspace(-1.0, 1.0, height)
-    b = tf.linspace(-1.0, 1.0, width)
-    xx, yy = tf.meshgrid(a, b, indexing='ij')
-    pts = tf.stack([yy, xx], axis=-1)
-    return tf.reshape(pts, [-1, 2])
-
-
-def _decowa_noisy_grid(width, height, noise_map):
-    grid = _decowa_grid_points_2d(width, height)
-    mod = tf.pad(noise_map, [[1, 1], [1, 1], [0, 0]])
-    return grid + tf.reshape(mod, [-1, 2])
-
-
-def _decowa_K(x_val, y_val):
-    eps = 1e-9
-    d2 = tf.reduce_sum(tf.square(x_val[:, :, None, :] - y_val[:, None, :, :]), axis=-1)
-    return d2 * tf.math.log(d2 + eps)
-
-
-def _decowa_P(x_val):
-    n_val = tf.shape(x_val)[0]
-    k_val = tf.shape(x_val)[1]
-    return tf.concat([tf.ones([n_val, k_val, 1]), x_val], axis=-1)
-
-
-def _decowa_tps_coeffs(x_val, y_val):
-    k_val = tf.shape(x_val)[1]
-    n_val = tf.shape(x_val)[0]
-    k_mat = _decowa_K(x_val, x_val)
-    p_mat = _decowa_P(x_val)
-    top = tf.concat([k_mat, p_mat], axis=-1)
-    bottom = tf.concat([tf.transpose(p_mat, [0, 2, 1]), tf.zeros([n_val, 3, 3])], axis=-1)
-    l_mat = tf.concat([top, bottom], axis=1)
-    z_mat = tf.concat([y_val, tf.zeros([n_val, 3, 2])], axis=1)
-    q_val = tf.linalg.solve(l_mat, z_mat)
-    return q_val[:, :k_val], q_val[:, k_val:]
-
-
-def _decowa_dense_grid(height, width):
-    gx = tf.linspace(-1.0, 1.0, width)
-    gy = tf.linspace(-1.0, 1.0, height)
-    x0 = tf.tile(gx[None, None, :], [1, height, 1])
-    y0 = tf.tile(gy[None, :, None], [1, 1, width])
-    grid = tf.stack([x0, y0], axis=-1)
-    return tf.reshape(grid, [1, height * width, 2])
-
-
-def _decowa_tps_grid(x_val, y_val, height, width):
-    w_coef, a_coef = _decowa_tps_coeffs(x_val, y_val)
-    base = _decowa_dense_grid(height, width)
-    u_mat = _decowa_K(base, x_val)
-    p_mat = _decowa_P(base)
-    grid = tf.matmul(p_mat, a_coef) + tf.matmul(u_mat, w_coef)
-    return tf.reshape(grid, [1, height, width, 2])
-
-
-def _decowa_grid_sample(img, grid):
-    n_val = tf.shape(img)[0]
-    height = tf.shape(img)[1]
-    width = tf.shape(img)[2]
-    height_f = tf.cast(height, tf.float32)
-    width_f = tf.cast(width, tf.float32)
-    x_val = grid[..., 0]
-    y_val = grid[..., 1]
-    ix = ((x_val + 1.0) * width_f - 1.0) / 2.0
-    iy = ((y_val + 1.0) * height_f - 1.0) / 2.0
-    ix0 = tf.floor(ix)
-    iy0 = tf.floor(iy)
-    wx1 = ix - ix0
-    wy1 = iy - iy0
-    wx0 = 1.0 - wx1
-    wy0 = 1.0 - wy1
-
-    def sample(ixc, iyc):
-        in_x = tf.logical_and(ixc >= 0.0, ixc <= width_f - 1.0)
-        in_y = tf.logical_and(iyc >= 0.0, iyc <= height_f - 1.0)
-        mask = tf.cast(tf.logical_and(in_x, in_y), tf.float32)[..., None]
-        xc = tf.clip_by_value(tf.cast(ixc, tf.int32), 0, width - 1)
-        yc = tf.clip_by_value(tf.cast(iyc, tf.int32), 0, height - 1)
-        bidx = tf.broadcast_to(tf.reshape(tf.range(n_val), [n_val, 1, 1]), tf.shape(xc))
-        idx = tf.stack([bidx, yc, xc], axis=-1)
-        return tf.gather_nd(img, idx) * mask
-
-    v00 = sample(ix0, iy0)
-    v01 = sample(ix0, iy0 + 1.0)
-    v10 = sample(ix0 + 1.0, iy0)
-    v11 = sample(ix0 + 1.0, iy0 + 1.0)
-    return (
-        v00 * (wx0 * wy0)[..., None]
-        + v10 * (wx1 * wy0)[..., None]
-        + v01 * (wx0 * wy1)[..., None]
-        + v11 * (wx1 * wy1)[..., None]
+def _ops_dim(x, input_size, resize_rate):
+    img_size = int(input_size[0])
+    img_resize = int(round(img_size * resize_rate))
+    rnd = tf.random.uniform(
+        [],
+        min(img_size, img_resize),
+        max(img_size, img_resize) + 1,
+        dtype=tf.int32,
     )
+    rescaled = tf.image.resize(x, (rnd, rnd))
+    pad_total = img_resize - rnd
+    pad_top = tf.random.uniform([], 0, pad_total + 1, dtype=tf.int32)
+    pad_bottom = pad_total - pad_top
+    pad_left = tf.random.uniform([], 0, pad_total + 1, dtype=tf.int32)
+    pad_right = pad_total - pad_left
+    padded = tf.pad(rescaled, [[0, 0], [pad_top, pad_bottom], [pad_left, pad_right], [0, 0]])
+    return tf.image.resize(padded, input_size)
 
 
-def _decowa_warp(adv, noise_map, height, width):
-    x_val = _decowa_grid_points_2d(DECOWA_MESH, DECOWA_MESH)[None, ...]
-    y_val = _decowa_noisy_grid(DECOWA_MESH, DECOWA_MESH, noise_map)[None, ...]
-    grid = _decowa_tps_grid(x_val, y_val, height, width)
-    grid = tf.tile(grid, [tf.shape(adv)[0], 1, 1, 1])
-    return _decowa_grid_sample(adv, grid)
+def _ops_apply_basic(x, op_id, input_size):
+    height = int(input_size[1])
+    width = int(input_size[0])
+    if op_id == 0:
+        return x
+    if op_id == 1:
+        return tf.reverse(x, axis=[1])
+    if op_id == 2:
+        return tf.reverse(x, axis=[2])
+    if op_id == 3:
+        return tf.roll(x, shift=np.random.randint(0, height), axis=1)
+    if op_id == 4:
+        return tf.roll(x, shift=np.random.randint(0, width), axis=2)
+    if op_id == 5:
+        return _ops_rotate(x, np.deg2rad(5.0))
+    if op_id == 6:
+        return _ops_rotate(x, np.deg2rad(-5.0))
+    if op_id == 7:
+        return _ops_rotate(x, np.deg2rad(15.0))
+    if op_id == 8:
+        return _ops_rotate(x, np.deg2rad(-15.0))
+    if op_id == 9:
+        return _ops_rotate(x, np.deg2rad(45.0))
+    if op_id == 10:
+        return _ops_rotate(x, np.deg2rad(-45.0))
+    if op_id == 11:
+        return tf.image.rot90(x, k=1)
+    if op_id == 12:
+        return tf.image.rot90(x, k=3)
+    if op_id == 13:
+        return tf.image.rot90(x, k=2)
+    if 14 <= op_id <= 20:
+        return x / float(op_id - 12)
+    return _ops_dim(x, input_size, 1.1 + 0.2 * float(op_id - 21))
 
 
-def _decowa_update_noise_map(model, adv, tgt_emb, attack_type, height, width):
-    noise_map = (tf.random.uniform([DECOWA_MESH - 2, DECOWA_MESH - 2, 2]) - 0.5) * DECOWA_NOISE_SCALE
+def _ops_init_operator_ids():
+    op_ids = []
+    for level in OPS_SAMPLE_LEVELS:
+        for _ in range(31):
+            op_ids.append(tuple(random.randrange(31) for _ in range(level)))
+    return op_ids
+
+
+def _ops_init_eps_list(x):
+    sample_ratios = np.arange(0.25, 1.76, 0.25, dtype=np.float32)
+    eps_list = []
+    for ratio in sample_ratios:
+        radius = float(OPS_BETA * EPSILON * ratio)
+        for _ in range(OPS_NUM_NEIGHBOR):
+            eps_list.append(tf.random.uniform(tf.shape(x), -radius, radius, dtype=x.dtype))
+    return eps_list
+
+
+def _ops_apply_operator(x, input_size, op_ids):
+    out = x
+    for op_id in op_ids:
+        out = _ops_apply_basic(out, op_id, input_size)
+    return out
+
+
+def _ops_grad(model, adv, tgt_emb, attack_type, input_size, noise=None, op_ids=None):
     with tf.GradientTape() as tape:
-        tape.watch(noise_map)
-        warped = _decowa_warp(adv, noise_map, height, width)
-        emb = compute_embedding(model, warped)
+        tape.watch(adv)
+        sample = adv if noise is None else adv + noise
+        if op_ids is not None:
+            sample = _ops_apply_operator(sample, input_size, op_ids)
+        emb = compute_embedding(model, sample)
         cos = tf.reduce_sum(emb * tgt_emb, axis=1)
         loss = attack_loss(cos, attack_type)
-    grad = tape.gradient(loss, noise_map)
+    grad = tape.gradient(loss, adv)
     if grad is None:
-        return noise_map
-    grad = tf.where(tf.math.is_finite(grad), grad, tf.zeros_like(grad))
-    return noise_map - DECOWA_RHO * grad
+        return tf.zeros_like(adv)
+    return tf.where(tf.math.is_finite(grad), grad, tf.zeros_like(grad))
 
 
-# Student-contributed attack integration:
-# DeCowA by Om Singh Rawat (IIT Delhi)
-# Paper basis: Boosting Adversarial Transferability across Model Genus by
-# Deformation-Constrained Warping (AAAI 2024)
-def decowa(model, x, tgt_emb, attack_type, input_size):
+# OPS by Guo et al., CVPR 2025:
+# Boosting Adversarial Transferability through Augmentation in Hypothesis Space.
+def ops_attack(model, x, tgt_emb, attack_type, input_size):
     adv = tf.identity(x)
     g = tf.zeros_like(x)
     alpha = EPSILON / NUM_ITER
     tgt_emb = tf.nn.l2_normalize(tgt_emb, axis=1)
-    height, width = int(input_size[1]), int(input_size[0])
+    eps_list = _ops_init_eps_list(x)
+
     for _ in range(NUM_ITER):
-        grads = tf.zeros_like(x)
-        for _ in range(DECOWA_NUM_WARPING):
-            noise_map = _decowa_update_noise_map(model, tf.stop_gradient(adv), tgt_emb, attack_type, height, width)
-            with tf.GradientTape() as tape:
-                tape.watch(adv)
-                warped = _decowa_warp(adv, noise_map, height, width)
-                emb = compute_embedding(model, warped)
-                cos = tf.reduce_sum(emb * tgt_emb, axis=1)
-                loss = attack_loss(cos, attack_type)
-            grad = tape.gradient(loss, adv)
-            grads += tf.where(tf.math.is_finite(grad), grad, tf.zeros_like(grad))
-        grads = grads / DECOWA_NUM_WARPING
-        grads = grads / (tf.reduce_mean(tf.abs(grads)) + 1e-8)
-        g = DECAY * g + grads
+        selected_eps = random.sample(eps_list, min(OPS_NUM_NEIGHBOR, len(eps_list)))
+        op_groups = []
+        for _ in selected_eps:
+            op_list = _ops_init_operator_ids()
+            op_groups.append(random.sample(op_list, min(OPS_NUM_OPERATOR, len(op_list))))
+
+        with tf.GradientTape() as tape:
+            tape.watch(adv)
+            samples = [adv]
+            for noise, selected_ops in zip(selected_eps, op_groups):
+                for op_ids in selected_ops:
+                    samples.append(_ops_apply_operator(adv + noise, input_size, op_ids))
+            batch = tf.concat(samples, axis=0)
+            tgt_rep = tf.repeat(tgt_emb, tf.shape(batch)[0], axis=0)
+            emb = compute_embedding(model, batch)
+            cos = tf.reduce_sum(emb * tgt_rep, axis=1)
+            loss = attack_loss(cos, attack_type)
+        grad = tape.gradient(loss, adv)
+        if grad is None:
+            grad = tf.zeros_like(adv)
+        grad = tf.where(tf.math.is_finite(grad), grad, tf.zeros_like(grad))
+        grad = grad / (tf.reduce_mean(tf.abs(grad)) + 1e-8)
+        g = DECAY * g + grad
         adv = adv + alpha * tf.sign(g)
         adv = tf.clip_by_value(adv, x - EPSILON, x + EPSILON)
         adv = tf.clip_by_value(adv, -1.0, 1.0)
@@ -545,10 +418,6 @@ def run_attack(attack_name: str, model, src, tgt, attack_type: str, input_size):
     if attack_name == 'MI_ADMIX_DI_TI':
         pool_imgs = tf.concat([src, tgt, src], axis=0)
         return mi_admix_di_ti(model, src, tgt_emb, attack_type, pool_imgs, input_size)
-    if attack_name == 'BPA_CNN':
-        return bpa_cnn(model, src, tgt_emb, attack_type)
-    if attack_name == 'BSR':
-        return bsr(model, src, tgt_emb, attack_type)
-    if attack_name == 'DECOWA':
-        return decowa(model, src, tgt_emb, attack_type, input_size)
+    if attack_name == 'OPS':
+        return ops_attack(model, src, tgt_emb, attack_type, input_size)
     raise ValueError(f'Unsupported attack: {attack_name}')

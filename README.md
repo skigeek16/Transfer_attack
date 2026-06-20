@@ -8,7 +8,7 @@ This repo is intentionally a standalone vanilla transfer-attack exercise.
 - a vanilla-only attack core with 5 implemented baseline attacks
 - a small curated subset for quick experiments
 - existing baseline results on that subset
-- a Track A assignment note for implementing a **new** transfer attack from recent literature
+- an OPS transfer-attack implementation and result summary
 
 ## Implemented baseline attacks
 - PGD
@@ -18,9 +18,7 @@ This repo is intentionally a standalone vanilla transfer-attack exercise.
 - MI-ADMIX-DI-TI
 
 ## Verified student-contributed attack
-- BPA-CNN (Om Singh Rawat, IIT Delhi)
-- BSR (Chirag Sharma, IIIT Vadodara)
-- DeCowA (Om Singh Rawat, IIT Delhi)
+- OPS (Operator-Perturbation-based Stochastic optimization), adapted from *Boosting Adversarial Transferability through Augmentation in Hypothesis Space*, CVPR 2025
 
 ## Current official subset baseline
 - SI_NI_FGSM: 29.17%
@@ -30,12 +28,9 @@ This repo is intentionally a standalone vanilla transfer-attack exercise.
 - PGD: 16.67%
 
 ## Current verified student results
-- BSR (Chirag Sharma, IIIT Vadodara): 36.46% breach rate, 0.2048 mean impact
-- This currently ranks first among the verified student-contributed attacks on the provided subset.
-- DeCowA (Om Singh Rawat, IIT Delhi): 32.50% breach rate, 0.1931 mean impact
-- This currently ranks second among the verified student-contributed attacks on the provided subset.
-- BPA_CNN (Om Singh Rawat, IIT Delhi): 30.21% breach rate, 0.1803 mean impact
-- This also ranks above the strongest vanilla baseline on the provided subset.
+- OPS: 40.42% breach rate, 0.2258 mean impact
+- OPS improves over the strongest vanilla baseline, SI_NI_FGSM, by 11.25 percentage points on `docs/subset_input_pairs.csv`.
+- OPS result files are in `results_ops/`.
 
 ## Not included
 - additional objective-level modifications from other project branches
@@ -82,9 +77,5 @@ Read:
 - `docs/trackA_assignment.md`
 - `core/README.md`
 - `results_baseline/baseline_notes.md`
-- `results_student_attacks/bsr/README.md`
-- `results_student_attacks/bsr/bsr_vs_current_baseline_summary.csv`
-- `results_student_attacks/decowa/README.md`
-- `results_student_attacks/decowa/decowa_vs_current_baseline_summary.csv`
-- `results_student_attacks/bpa_cnn/README.md`
-- `results_student_attacks/bpa_cnn/bpa_cnn_vs_current_baseline_summary.csv`
+- `results_ops/README.md`
+- `results_ops/ops_vs_current_baseline_summary.csv`

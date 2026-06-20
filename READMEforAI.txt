@@ -12,6 +12,8 @@ What is already implemented
   - TI_FGSM
   - SI_NI_FGSM
   - MI_ADMIX_DI_TI
+- Student attack in core/transfer_attack_core.py:
+  - OPS
 - Supported attacker models:
   - Facenet512
   - ArcFace
@@ -49,6 +51,8 @@ Key files
   - Long-format evaluated baseline table.
 - results_baseline/subset_raw_similarities_long.csv
   - Raw similarity values used to derive the subset baseline summaries.
+- results_ops/
+  - OPS result CSVs and assignment result note.
 - scripts/build_subset_baselines.py
   - Rebuilds subset baseline CSVs from the raw long similarity file.
 - experiments/run_vanilla_subset_generation.py

@@ -10,9 +10,7 @@ Included baseline attacks:
 - MI-ADMIX-DI-TI
 
 Verified student-contributed attacks now included:
-- BPA_CNN
-- BSR
-- DECOWA
+- OPS
 
 Not included:
 - extra objective-level modifications from other project branches
